@@ -177,11 +177,35 @@ def save_businesses(records, state_code="", industry_tag=""):
     return len(rows)
 
 
+def vault_lookup(keys):
+    cols = [
+        "business_name", "website", "email", "phone", "alt_phone", "phone_sources",
+        "linkedin", "facebook", "instagram", "other_socials", "verified", "location",
+        "site_status", "last_verified", "accuracy", "email_check",
+    ]
+    names = [
+        "Business Name", "Website", "Email", "Phone", "Alt Phone", "Phone Sources",
+        "LinkedIn", "Facebook", "Instagram", "Other Socials", "Verified", "Location",
+        "Website Status", "Last Verified", "Confidence Score", "Email Check",
+    ]
+    out = {}
+    keys = list(dict.fromkeys(keys))
+    conn = get_conn()
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        cur = conn.execute(f"SELECT domain, {', '.join(cols)} FROM businesses WHERE domain IN ({marks})", chunk)
+        for row in cur:
+            out[row[0]] = dict(zip(names, [x if x is not None else "" for x in row[1:]]))
+    conn.close()
+    return out
+
+
 def stale_businesses(limit=600):
     conn = get_conn()
     rows = conn.execute(
         """
-        SELECT business_name, website, email, phone, linkedin, facebook,
+        SELECT business_name, website, email, phone, phone_sources, linkedin, facebook,
                instagram, other_socials, location, state_code
         FROM businesses
         WHERE website IS NOT NULL AND website != ''
@@ -191,7 +215,7 @@ def stale_businesses(limit=600):
         (limit,),
     ).fetchall()
     conn.close()
-    keys = ["Business Name", "Website", "Email", "Phone", "LinkedIn", "Facebook", "Instagram", "Other Socials", "Location", "_state"]
+    keys = ["Business Name", "Website", "Email", "Phone", "Phone Sources", "LinkedIn", "Facebook", "Instagram", "Other Socials", "Location", "_state"]
     return [dict(zip(keys, [x or "" for x in row])) for row in rows]
 
 
