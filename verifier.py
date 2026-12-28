@@ -5,8 +5,8 @@ from datetime import datetime
 from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
-from people import extract_people
-from checks import clean_phone, has_mx, name_check, score_business
+from people import extract_people, social_slug_ok
+from checks import clean_phone, has_mx, name_check, score_business, GENERIC
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -15,6 +15,7 @@ HEADERS = {
 
 EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?\(?([2-9][0-9]{2})\)?[-.\s]?([2-9][0-9]{2})[-.\s]?([0-9]{4})\b")
+RAW_SOCIAL_RE = re.compile(r"https?:\\?/\\?/(?:[a-z0-9-]+\.)?(?:facebook|instagram|linkedin|twitter|x|youtube)\.com\\?/[A-Za-z0-9_.\-/%@\\]+", re.I)
 
 BAD_EMAIL = (
     "sentry", "example", "wixpress", "squarespace", "shopify", "wordpress", "wpengine",
@@ -22,6 +23,13 @@ BAD_EMAIL = (
     "no-reply", "domain.com", "email.com", "yourdomain", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
 )
 BAD_SOCIAL = ("/sharer", "/share", "/intent/", "/login", "/signup", "/policies", "/help", "/watch?", "/hashtag/", "share.php", "/plugins/", "/dialog/")
+BAD_FIRST = {
+    "tr", "plugins", "sharer", "share", "dialog", "login", "groups", "events", "hashtag", "watch",
+    "reel", "reels", "explore", "p", "policies", "help", "privacy", "about", "business", "legal",
+    "ads", "intent", "i", "home", "search", "profile.php", "public", "stories", "tv", "video",
+    "videos", "photo", "photos", "permalink.php", "story.php", "sharer.php", "accounts",
+    "v2.0", "v3.0", "v18.0", "embed", "tag", "feed", "web", "recover", "r.php",
+}
 BLOCK_CODES = (401, 403, 405, 429, 503)
 
 
@@ -41,7 +49,7 @@ def text_phones(text):
 
 
 def ld_org_info(soup):
-    phones, names = [], []
+    phones, names, sames = [], [], []
 
     def walk(o):
         if isinstance(o, list):
@@ -54,6 +62,10 @@ def ld_org_info(soup):
                     phones.append(str(o["telephone"]))
                 if isinstance(o.get("name"), str):
                     names.append(o["name"])
+                s = o.get("sameAs")
+                for v in (s if isinstance(s, list) else [s]):
+                    if isinstance(v, str):
+                        sames.append(v)
             for v in o.values():
                 if isinstance(v, (dict, list)):
                     walk(v)
@@ -63,7 +75,7 @@ def ld_org_info(soup):
             walk(json.loads(sc.string or sc.get_text() or ""))
         except Exception:
             continue
-    return phones, names
+    return phones, names, sames
 
 
 def host_of(u):
@@ -90,34 +102,46 @@ def verify_social(href, kind):
     low = href.lower().strip()
     if any(x in low for x in BAD_SOCIAL):
         return ""
-    clean = href.split("?")[0].rstrip("/")
+    clean = href.split("?")[0].split("#")[0].replace("\\/", "/").rstrip("/")
     if clean.startswith("//"):
         clean = "https:" + clean
-    path = urlparse(clean if "//" in clean else "https://" + clean).path.strip("/")
+    parsed = urlparse(clean if "//" in clean else "https://" + clean)
+    segs = [s for s in parsed.path.split("/") if s]
+    if not segs:
+        return ""
+    first = segs[0].lower()
     if kind == "li":
-        return clean if path.startswith(("company/", "school/")) else ""
+        return clean if first in ("company", "school") and len(segs) > 1 else ""
     if kind in ("fb", "ig", "x"):
-        return clean if len(path) > 1 else ""
+        return clean if first not in BAD_FIRST and len(first) > 1 else ""
     if kind == "yt":
-        return clean if path.startswith(("@", "c/", "channel/", "user/")) else ""
+        return clean if (first.startswith("@") or first in ("c", "channel", "user")) else ""
     return ""
 
 
-def add_social(url, sc, others):
+def collect_social(url, cands):
     kind = classify(url)
     if not kind:
         return
     v = verify_social(url, kind)
-    if not v:
-        return
-    if kind == "li":
-        sc["LinkedIn"] = sc["LinkedIn"] or v
-    elif kind == "fb":
-        sc["Facebook"] = sc["Facebook"] or v
-    elif kind == "ig":
-        sc["Instagram"] = sc["Instagram"] or v
-    else:
-        others.add(v)
+    if v and v.lower() not in {x.lower() for x in cands[kind]}:
+        cands[kind].append(v)
+
+
+def slug_of(url):
+    return re.sub(r"[^a-z0-9]", "", urlparse(url).path.lower())
+
+
+def social_score(u, core, toks):
+    s = slug_of(u)
+    pts = 2 if (len(core) >= 4 and (core in s or (len(s) >= 4 and s in core))) else 0
+    return pts + sum(1 for t in toks if t in s)
+
+
+def best_social(urls, core, toks):
+    if not urls:
+        return ""
+    return sorted(urls, key=lambda u: -social_score(u, core, toks))[0]
 
 
 def person_key(p):
@@ -134,6 +158,7 @@ def merge_person(old, new):
 
 def enrich_single(biz):
     u = biz.get("Website", "")
+    name = biz.get("Business Name", "")
     cand = {}
 
     def add(raw, src, w):
@@ -143,13 +168,21 @@ def enrich_single(biz):
             c[0] += w
             c[1].add(src)
 
-    for raw in str(biz.get("Phone", "") or "").split(", "):
-        add(raw, "Listing", 3)
+    srcs = [s for s in str(biz.get("Phone Sources", "") or "").split(" + ") if s and s != "Website"]
+    for i, raw in enumerate(str(biz.get("Phone", "") or "").split(", ")):
+        if i == 0:
+            for s in (srcs or ["Listing"]):
+                add(raw, s, 3)
+        else:
+            add(raw, "Listing", 3)
     add(biz.get("_npi_phone", ""), "NPI Registry", 3)
 
     em = {e for e in str(biz.get("Email", "")).split(", ") if e}
-    sc = {k: (biz.get(k) or "") for k in ("LinkedIn", "Facebook", "Instagram", "Other Socials")}
-    others = {x for x in str(sc["Other Socials"]).split(", ") if x}
+    cands = {"li": [], "fb": [], "ig": [], "x": [], "yt": []}
+    for k in ("LinkedIn", "Facebook", "Instagram", "Other Socials"):
+        for v in str(biz.get(k) or "").split(", "):
+            if v:
+                collect_social(v, cands)
     people_map = {}
     for p in biz.get("_people") or []:
         if person_key(p):
@@ -169,9 +202,11 @@ def enrich_single(biz):
                 reached = True
                 ht = r.text[:600000]
                 sp = BeautifulSoup(ht, "html.parser")
-                ld_phones, ld_names = ld_org_info(sp)
+                ld_phones, ld_names, sames = ld_org_info(sp)
                 for raw in ld_phones:
                     add(raw, "Website", 3)
+                for v in sames:
+                    collect_social(v, cands)
                 if idx == 0:
                     site_names.extend(ld_names[:5])
                     if sp.title and sp.title.string:
@@ -179,9 +214,6 @@ def enrich_single(biz):
                     og = sp.find("meta", property="og:site_name")
                     if og and og.get("content"):
                         site_names.append(og["content"])
-                for script in sp.find_all("script", type="application/ld+json"):
-                    for m in re.findall(r'https?://[^"\s\\]+', script.string or ""):
-                        add_social(m, sc, others)
                 for a in sp.find_all("a", href=True):
                     hr = a["href"].strip()
                     lw = hr.lower()
@@ -192,7 +224,9 @@ def enrich_single(biz):
                     elif lw.startswith("tel:"):
                         add(hr, "Website", 2)
                     else:
-                        add_social(hr, sc, others)
+                        collect_social(hr, cands)
+                for m in list(dict.fromkeys(RAW_SOCIAL_RE.findall(ht)))[:60]:
+                    collect_social(m.replace("\\/", "/").rstrip(".,;)\"'\\"), cands)
                 for e in EMAIL_RE.findall(ht):
                     if not any(b in e.lower() for b in BAD_EMAIL):
                         em.add(e.lower())
@@ -206,8 +240,7 @@ def enrich_single(biz):
                         merge_person(people_map[k], person)
                     else:
                         people_map[k] = person
-                has_social = sc["LinkedIn"] or sc["Facebook"] or sc["Instagram"] or others
-                if em and has_social and people_map and cand:
+                if em and any(cands[k] for k in ("li", "fb", "ig")) and people_map and cand:
                     break
             except Exception:
                 continue
@@ -219,6 +252,22 @@ def enrich_single(biz):
             biz["Website Status"] = "Unreachable"
     else:
         biz["Website Status"] = ""
+
+    core = re.sub(r"[^a-z0-9]", "", dom.split(".")[0]) if dom else ""
+    toks = [t for t in re.split(r"[^a-z]+", name.lower()) if len(t) >= 4 and t not in GENERIC]
+    people_names = [p["name"] for p in people_map.values()]
+    for key in ("fb", "ig", "x"):
+        cands[key] = [
+            x for x in cands[key]
+            if social_score(x, core, toks) > 0 or not any(social_slug_ok(n, x.lower()) for n in people_names)
+        ]
+    sc = {
+        "LinkedIn": best_social(cands["li"], core, toks),
+        "Facebook": best_social(cands["fb"], core, toks),
+        "Instagram": best_social(cands["ig"], core, toks),
+    }
+    others = [x for x in (best_social(cands["x"], core, toks), best_social(cands["yt"], core, toks)) if x]
+    sc["Other Socials"] = ", ".join(others)
 
     person_phones = {p.get("phone") for p in people_map.values() if p.get("phone")}
     for num in list(cand):
@@ -237,9 +286,8 @@ def enrich_single(biz):
             good.append((e, ok))
     biz["Email"] = ", ".join(e for e, _ in good[:2])
     biz["Email Check"] = ("MX OK" if good[0][1] else "Unchecked") if good else ""
-    biz["Name Check"] = name_check(biz.get("Business Name", ""), site_names, dom) if reached else "Unknown"
+    biz["Name Check"] = name_check(name, site_names, dom) if reached else "Unknown"
 
-    sc["Other Socials"] = ", ".join(sorted(others)[:2])
     biz.update(sc)
     biz["Last Verified"] = datetime.utcnow().strftime("%Y-%m-%d")
     biz["_people"] = sorted(people_map.values(), key=lambda x: -x["confidence"])[:8]
@@ -263,6 +311,7 @@ def safe_enrich(biz):
         for k in ("Email", "LinkedIn", "Facebook", "Instagram", "Other Socials"):
             biz.setdefault(k, "")
         biz["Verified"] = "Contact Only"
+        biz["Last Verified"] = datetime.utcnow().strftime("%Y-%m-%d")
         return biz
 
 
