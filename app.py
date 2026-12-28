@@ -1,5 +1,7 @@
 import os
+import time
 import traceback
+from datetime import datetime, timedelta
 import pandas as pd
 import streamlit as st
 
@@ -31,13 +33,54 @@ def make_df(records):
     return df.rename(columns=RENAME)
 
 
+def pending(records, cutoff):
+    return [r for r in records if r.get("Website") and not r.get("_tried") and str(r.get("Last Verified", "")) < cutoff]
+
+
 try:
     from verifier import enrich_batch
     from checks import prep_unscanned, to_dial
-    from storage import save_businesses, save_people, query_vault, vault_stats, people_stats, biz_key, key_contacts
+    from storage import (
+        save_businesses, save_people, query_vault, vault_lookup, vault_stats,
+        people_stats, biz_key, key_contacts,
+    )
     from industries import INDUSTRY_TAXONOMY
     from states import STATE_HUBS
     from vault_view import render_vault_browser
+
+    def attach_contacts(records):
+        contacts = key_contacts([biz_key(r) for r in records])
+        for r in records:
+            c = contacts.get(biz_key(r))
+            r["Key Contact"] = f"{c[0]} - {c[1]}" if c else ""
+            for k, v in zip(CONTACT_KEYS, c[2:] if c else [""] * len(CONTACT_KEYS)):
+                r[k] = v
+
+    def scan_pending(records, batch_size, minutes, state_code, industry, cutoff):
+        total = len(pending(records, cutoff))
+        if not total:
+            return 0
+        deadline = time.time() + minutes * 60
+        bar = st.progress(0, text=f"Scanning {total:,} websites for socials, emails and officials...")
+        done = 0
+        while True:
+            todo = pending(records, cutoff)[:batch_size]
+            if not todo:
+                break
+            for r in todo:
+                r["_tried"] = True
+            base = done
+            enrich_batch(
+                todo,
+                lambda d, t, base=base: bar.progress(min((base + d) / total, 1.0), text=f"Scanned {base + d:,} of {total:,} websites..."),
+            )
+            save_businesses(todo, state_code=state_code, industry_tag=industry)
+            save_people(todo, state_code=state_code)
+            done += len(todo)
+            if time.time() >= deadline:
+                break
+        bar.empty()
+        return done
 
     total_vault, social_vault, email_vault = vault_stats()
     people_total, people_email = people_stats()
@@ -72,11 +115,17 @@ try:
         default_loc = "" if selected_state == "Custom City or State..." else selected_state
         location = st.text_input("US State or City", value=default_loc, placeholder="e.g. Texas, FL, Austin, TX")
     with c3:
-        scan_limit = st.selectbox("Deep Website Scan Cap", [250, 500, 1000, 2500], index=0)
+        scan_limit = st.selectbox("Websites scanned per batch", [250, 500, 1000], index=1)
     with c4:
         st.write("")
         st.write("")
         run = st.button("Search & Extract", type="primary", use_container_width=True)
+
+    s1, s2 = st.columns(2)
+    with s1:
+        auto_min = s1.selectbox("Keep scanning websites automatically for (minutes)", [0, 5, 10, 20], index=1)
+    with s2:
+        fresh_days = s2.selectbox("Re-scan sites last checked more than (days) ago", [7, 30, 90], index=1)
 
     opt1, opt2, opt3, opt4, opt5 = st.columns([1, 1, 1, 1, 1.4])
     with opt1:
@@ -94,24 +143,23 @@ try:
         if not industry or not location:
             st.warning("Please select or enter both an industry and a U.S. state or city.")
         else:
+            cutoff = (datetime.utcnow() - timedelta(days=fresh_days)).strftime("%Y-%m-%d")
             with st.spinner("Searching Overture Maps, Google, NPI and web sources..."):
                 cands, state_code, q_count, errs = cached_discovery(industry, location, deep_maps)
 
-            all_sites = [c for c in cands if c.get("Website")]
-            with_sites = all_sites[:scan_limit]
-            rest = all_sites[scan_limit:]
-            no_sites = [c for c in cands if not c.get("Website")]
+            vmap = vault_lookup([biz_key(c) for c in cands])
+            for c in cands:
+                prep_unscanned(c)
+                v = vmap.get(biz_key(c))
+                if not v:
+                    continue
+                stored = {k: val for k, val in v.items() if val not in ("", None) and k not in ("Business Name", "Location", "Website")}
+                if str(stored.get("Last Verified", "")) < cutoff:
+                    for k in ("Phone", "Alt Phone", "Phone Sources", "Confidence Score", "Last Verified"):
+                        stored.pop(k, None)
+                c.update(stored)
 
-            enriched = []
-            if with_sites:
-                bar = st.progress(0, text=f"Found {len(cands):,} businesses. Scanning {len(with_sites):,} websites...")
-                enriched = enrich_batch(with_sites, lambda d, t: bar.progress(d / t, text=f"Scanned {d}/{t} websites..."))
-                bar.empty()
-
-            for ns in no_sites + rest:
-                prep_unscanned(ns)
-
-            final_records = enriched + no_sites + rest
+            final_records = cands
             save_businesses(final_records, state_code=state_code, industry_tag=industry)
             save_people(final_records, state_code=state_code)
 
@@ -134,22 +182,31 @@ try:
                     seen_keys.add(key)
                     final_records.append(vr)
 
-            contacts = key_contacts([biz_key(r) for r in final_records])
-            for r in final_records:
-                c = contacts.get(biz_key(r))
-                r["Key Contact"] = f"{c[0]} - {c[1]}" if c else ""
-                for k, v in zip(CONTACT_KEYS, c[2:] if c else [""] * len(CONTACT_KEYS)):
-                    r[k] = v
+            scan_pending(final_records, scan_limit, auto_min, state_code, industry, cutoff)
+            attach_contacts(final_records)
 
             st.session_state["results"] = {
                 "records": final_records,
                 "industry": industry,
                 "location": location,
                 "errs": errs,
+                "state_code": state_code,
+                "cutoff": cutoff,
             }
 
     res = st.session_state.get("results")
     if res:
+        left = pending(res["records"], res["cutoff"])
+        if left:
+            st.warning(
+                f"{len(left):,} businesses still need a website scan. Their social profiles, "
+                f"emails and officials stay blank until they are scanned."
+            )
+            if st.button(f"🔄 Scan next {min(scan_limit, len(left)):,} websites now", type="primary"):
+                scan_pending(res["records"], scan_limit, auto_min, res["state_code"], res["industry"], res["cutoff"])
+                attach_contacts(res["records"])
+                st.rerun()
+
         df = make_df(res["records"])
         if only_verified:
             df = df[df["Verified"].isin(["Full Verified", "Email Found", "Socials Found"])]
@@ -169,10 +226,12 @@ try:
             n_conf = int((df["Phone Sources"].astype(str).str.contains(r"\+", regex=True)).sum())
             n_people = int((df["Key Contact"] != "").sum())
             n_opn = int((df["Official Phone"] != "").sum())
+            n_scan = int((df["Last Verified"] != "").sum())
             st.success(
                 f"Found {len(df):,} businesses for '{res['industry']}' in {res['location']} | "
-                f"{n_phone:,} company phones ({n_conf:,} confirmed by 2+ sources) | {n_email:,} emails | "
-                f"{n_social:,} with socials | {n_people:,} named officials ({n_opn:,} with a phone)"
+                f"{n_scan:,} scanned | {n_social:,} with socials | {n_email:,} emails | "
+                f"{n_phone:,} company phones ({n_conf:,} confirmed by 2+ sources) | "
+                f"{n_people:,} named officials ({n_opn:,} with a phone)"
             )
             st.dataframe(df, use_container_width=True, hide_index=True)
 
