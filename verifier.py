@@ -2,20 +2,24 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 from people import extract_people, social_slug_ok
 from checks import clean_phone, has_mx, name_check, score_business, GENERIC
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
 EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?\(?([2-9][0-9]{2})\)?[-.\s]?([2-9][0-9]{2})[-.\s]?([0-9]{4})\b")
-RAW_SOCIAL_RE = re.compile(r"https?:\\?/\\?/(?:[a-z0-9-]+\.)?(?:facebook|instagram|linkedin|twitter|x|youtube)\.com\\?/[A-Za-z0-9_.\-/%@\\]+", re.I)
+RAW_SOCIAL_RE = re.compile(r"https?:\\?/\\?/(?:[a-z0-9-]+\.)?(?:facebook|instagram|linkedin|twitter|x|youtube|tiktok)\.com\\?/[A-Za-z0-9_.\-/%@\\]+", re.I)
 
 BAD_EMAIL = (
     "sentry", "example", "wixpress", "squarespace", "shopify", "wordpress", "wpengine",
@@ -26,11 +30,22 @@ BAD_SOCIAL = ("/sharer", "/share", "/intent/", "/login", "/signup", "/policies",
 BAD_FIRST = {
     "tr", "plugins", "sharer", "share", "dialog", "login", "groups", "events", "hashtag", "watch",
     "reel", "reels", "explore", "p", "policies", "help", "privacy", "about", "business", "legal",
-    "ads", "intent", "i", "home", "search", "profile.php", "public", "stories", "tv", "video",
+    "ads", "intent", "i", "home", "search", "public", "stories", "tv", "video",
     "videos", "photo", "photos", "permalink.php", "story.php", "sharer.php", "accounts",
     "v2.0", "v3.0", "v18.0", "embed", "tag", "feed", "web", "recover", "r.php",
 }
 BLOCK_CODES = (401, 403, 405, 429, 503)
+
+
+def fetch_page(url, timeout=7):
+    try:
+        return requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+    except requests.exceptions.SSLError:
+        return requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True, verify=False)
+    except requests.exceptions.ConnectionError:
+        if url.startswith("https://"):
+            return requests.get("http://" + url[8:], headers=HEADERS, timeout=timeout, allow_redirects=True)
+        raise
 
 
 def verify_phone(raw):
@@ -83,18 +98,24 @@ def host_of(u):
     return h[4:] if h.startswith("www.") else h
 
 
+def is_dom(h, d):
+    return h == d or h.endswith("." + d)
+
+
 def classify(url):
     h = host_of(url)
-    if h.endswith("linkedin.com"):
+    if is_dom(h, "linkedin.com"):
         return "li"
-    if h.endswith("facebook.com"):
+    if is_dom(h, "facebook.com") or h in ("fb.com", "fb.me"):
         return "fb"
-    if h.endswith("instagram.com"):
+    if is_dom(h, "instagram.com") or h == "instagr.am":
         return "ig"
     if h in ("x.com", "twitter.com"):
         return "x"
-    if h.endswith("youtube.com"):
+    if is_dom(h, "youtube.com"):
         return "yt"
+    if is_dom(h, "tiktok.com"):
+        return "tt"
     return ""
 
 
@@ -102,6 +123,9 @@ def verify_social(href, kind):
     low = href.lower().strip()
     if any(x in low for x in BAD_SOCIAL):
         return ""
+    if kind == "fb" and "profile.php" in low:
+        m = re.search(r"[?&]id=(\d+)", href)
+        return f"https://www.facebook.com/profile.php?id={m.group(1)}" if m else ""
     clean = href.split("?")[0].split("#")[0].replace("\\/", "/").rstrip("/")
     if clean.startswith("//"):
         clean = "https:" + clean
@@ -116,6 +140,8 @@ def verify_social(href, kind):
         return clean if first not in BAD_FIRST and len(first) > 1 else ""
     if kind == "yt":
         return clean if (first.startswith("@") or first in ("c", "channel", "user")) else ""
+    if kind == "tt":
+        return clean if first.startswith("@") else ""
     return ""
 
 
@@ -178,7 +204,7 @@ def enrich_single(biz):
     add(biz.get("_npi_phone", ""), "NPI Registry", 3)
 
     em = {e for e in str(biz.get("Email", "")).split(", ") if e}
-    cands = {"li": [], "fb": [], "ig": [], "x": [], "yt": []}
+    cands = {"li": [], "fb": [], "ig": [], "x": [], "yt": [], "tt": []}
     for k in ("LinkedIn", "Facebook", "Instagram", "Other Socials"):
         for v in str(biz.get(k) or "").split(", "):
             if v:
@@ -191,10 +217,13 @@ def enrich_single(biz):
     dom = host_of(u) if u else ""
 
     if u:
-        pages = [u, urljoin(u, "/about"), urljoin(u, "/team"), urljoin(u, "/contact")]
+        pages = [
+            u, urljoin(u, "/about"), urljoin(u, "/about-us"),
+            urljoin(u, "/team"), urljoin(u, "/contact"), urljoin(u, "/contact-us"),
+        ]
         for idx, pg in enumerate(pages):
             try:
-                r = requests.get(pg, headers=HEADERS, timeout=5, allow_redirects=True)
+                r = fetch_page(pg)
                 if idx == 0:
                     home_code = r.status_code
                 if r.status_code != 200 or "text/html" not in r.headers.get("Content-Type", ""):
@@ -214,6 +243,8 @@ def enrich_single(biz):
                     og = sp.find("meta", property="og:site_name")
                     if og and og.get("content"):
                         site_names.append(og["content"])
+                for lk in sp.find_all("link", href=True):
+                    collect_social(lk["href"], cands)
                 for a in sp.find_all("a", href=True):
                     hr = a["href"].strip()
                     lw = hr.lower()
@@ -227,6 +258,10 @@ def enrich_single(biz):
                         collect_social(hr, cands)
                 for m in list(dict.fromkeys(RAW_SOCIAL_RE.findall(ht)))[:60]:
                     collect_social(m.replace("\\/", "/").rstrip(".,;)\"'\\"), cands)
+                for enc in re.findall(r"href=(https?%3A%2F%2F[^&\"'\s]+)", ht)[:10]:
+                    collect_social(unquote(enc), cands)
+                for handle in re.findall(r"screen_name=([A-Za-z0-9_]{2,15})", ht)[:2]:
+                    collect_social("https://twitter.com/" + handle, cands)
                 for e in EMAIL_RE.findall(ht):
                     if not any(b in e.lower() for b in BAD_EMAIL):
                         em.add(e.lower())
@@ -240,7 +275,8 @@ def enrich_single(biz):
                         merge_person(people_map[k], person)
                     else:
                         people_map[k] = person
-                if em and any(cands[k] for k in ("li", "fb", "ig")) and people_map and cand:
+                has_soc = any(cands[k] for k in ("li", "fb", "ig"))
+                if em and has_soc and cand and (people_map or idx >= 3):
                     break
             except Exception:
                 continue
@@ -266,7 +302,7 @@ def enrich_single(biz):
         "Facebook": best_social(cands["fb"], core, toks),
         "Instagram": best_social(cands["ig"], core, toks),
     }
-    others = [x for x in (best_social(cands["x"], core, toks), best_social(cands["yt"], core, toks)) if x]
+    others = [x for x in (best_social(cands[k], core, toks) for k in ("x", "yt", "tt")) if x]
     sc["Other Socials"] = ", ".join(others)
 
     person_phones = {p.get("phone") for p in people_map.values() if p.get("phone")}
