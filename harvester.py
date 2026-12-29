@@ -6,6 +6,7 @@ from discovery import run_full_discovery
 from verifier import enrich_batch
 from checks import prep_unscanned
 from storage import save_businesses, save_people, stale_businesses, vault_stats, people_stats
+from social_finder import backfill
 
 
 def harvest_cycle(batches=1):
@@ -33,7 +34,7 @@ def harvest_cycle(batches=1):
         print(f"  saved {saved} businesses and {people} people")
 
 
-def refresh_stale(minutes=30, chunk=500):
+def refresh_stale(minutes=20, chunk=500):
     deadline = time.time() + minutes * 60
     total = live = dead = socials = 0
     while time.time() < deadline:
@@ -52,9 +53,24 @@ def refresh_stale(minutes=30, chunk=500):
     print(f"Backlog pass done: {total} businesses re-verified.")
 
 
+def social_pass(minutes=12, chunk=40):
+    deadline = time.time() + minutes * 60
+    checked = found = 0
+    while time.time() < deadline:
+        s = backfill(chunk)
+        checked += s["checked"]
+        found += s["found"]
+        for e in s["errors"]:
+            print(f"  social search warning: {e}")
+        if not s["checked"]:
+            break
+    print(f"Social search pass: checked {checked} businesses, found profiles for {found}.")
+
+
 if __name__ == "__main__":
     harvest_cycle(batches=1)
-    refresh_stale(minutes=30, chunk=500)
+    refresh_stale(minutes=20)
+    social_pass(minutes=12)
     total, socials, emails = vault_stats()
     p_total, _ = people_stats()
     print(f"Vault -> Businesses: {total:,} | Socials: {socials:,} | Emails: {emails:,} | People: {p_total:,}")
