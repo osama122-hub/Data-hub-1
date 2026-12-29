@@ -47,7 +47,7 @@ try:
     from industries import INDUSTRY_TAXONOMY
     from states import STATE_HUBS
     from vault_view import render_vault_browser
-
+    from tools_panel import render_tools
     def attach_contacts(records):
         contacts = key_contacts([biz_key(r) for r in records])
         for r in records:
@@ -97,7 +97,7 @@ try:
     st.divider()
 
     render_vault_browser()
-
+    render_tools()
     preset_cats = ["Custom Keyword..."] + [c.title() for c in INDUSTRY_TAXONOMY.keys()]
     state_presets = ["Custom City or State..."] + [s.title() for s in STATE_HUBS.keys()]
 
