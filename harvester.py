@@ -34,7 +34,7 @@ def harvest_cycle(batches=1):
         print(f"  saved {saved} businesses and {people} people")
 
 
-def refresh_stale(minutes=20, chunk=500):
+def refresh_stale(minutes=15, chunk=400):
     deadline = time.time() + minutes * 60
     total = live = dead = socials = 0
     while time.time() < deadline:
@@ -53,7 +53,7 @@ def refresh_stale(minutes=20, chunk=500):
     print(f"Backlog pass done: {total} businesses re-verified.")
 
 
-def social_pass(minutes=12, chunk=40):
+def social_pass(minutes=10, chunk=40):
     deadline = time.time() + minutes * 60
     checked = found = 0
     while time.time() < deadline:
@@ -64,13 +64,35 @@ def social_pass(minutes=12, chunk=40):
             print(f"  social search warning: {e}")
         if not s["checked"]:
             break
-    print(f"Social search pass: checked {checked} businesses, found profiles for {found}.")
+    print(f"Name search pass: checked {checked} businesses, found profiles for {found}.")
+
+
+def render_pass(minutes=8, chunk=60):
+    try:
+        from render_scan import render_backfill
+    except Exception as e:
+        print(f"Browser pass skipped: {type(e).__name__}: {e}")
+        return
+    deadline = time.time() + minutes * 60
+    checked = found = 0
+    while time.time() < deadline:
+        try:
+            s = render_backfill(chunk)
+        except Exception as e:
+            print(f"Browser pass stopped: {type(e).__name__}: {e}")
+            break
+        checked += s["checked"]
+        found += s["found"]
+        if not s["checked"] and not s["found"]:
+            break
+    print(f"Browser pass: rendered {checked} sites, found profiles on {found}.")
 
 
 if __name__ == "__main__":
     harvest_cycle(batches=1)
-    refresh_stale(minutes=20)
-    social_pass(minutes=12)
+    refresh_stale(minutes=15)
+    social_pass(minutes=10)
+    render_pass(minutes=8)
     total, socials, emails = vault_stats()
     p_total, _ = people_stats()
     print(f"Vault -> Businesses: {total:,} | Socials: {socials:,} | Emails: {emails:,} | People: {p_total:,}")
