@@ -264,8 +264,9 @@ def run_full_discovery(industry, location, deep_places=True):
         nk = re.sub(r"[^a-z0-9]", "", it["Business Name"].lower())
         key = d if d else f"npi_{nk}_{it['Location']}"
         if key in ded:
-            if not ded[key].get("Phone") and it.get("Phone"):
-                ded[key]["Phone"] = it["Phone"]
+            for fld in ("Phone", "Email", "LinkedIn", "Facebook", "Instagram", "Other Socials"):
+                if not ded[key].get(fld) and it.get(fld):
+                    ded[key][fld] = it[fld]
             continue
         ded[key] = it
 
