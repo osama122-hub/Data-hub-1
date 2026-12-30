@@ -2,7 +2,7 @@ name: Autonomous US Lead Harvester
 
 on:
   # schedule:
-  #   - cron: "0 */6 * * *"
+  #   - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -26,7 +26,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install Dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install playwright
+          playwright install --with-deps chromium
 
       - name: Run Harvester and Refresh
         run: python harvester.py
