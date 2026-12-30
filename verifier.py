@@ -33,6 +33,7 @@ BAD_FIRST = {
     "ads", "intent", "i", "home", "search", "public", "stories", "tv", "video",
     "videos", "photo", "photos", "permalink.php", "story.php", "sharer.php", "accounts",
     "v2.0", "v3.0", "v18.0", "embed", "tag", "feed", "web", "recover", "r.php",
+    "facebook", "instagram", "twitter", "linkedin", "youtube", "meta", "wix", "wixcom", "squarespace", "godaddy", "weebly", "shopify", "wordpress", "webflow", "elementor", "hostgator", "bluehost", "google", "apple",
 }
 BLOCK_CODES = (401, 403, 405, 429, 503)
 
